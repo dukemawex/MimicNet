@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SSH</title>
+  <link
+    rel="stylesheet"
+    href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.min.css"
+  />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0d0d0d;
+      overflow: hidden;
+    }
+    #terminal-container {
+      width: 100%; height: 100%;
+      padding: 6px 8px;
+    }
+  </style>
+</head>
+<body>
+  <div id="terminal-container"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.min.js"></script>
+  <script>
+    // -------------------------------------------------------------------------
+    // Terminal initialisation
+    // -------------------------------------------------------------------------
+    const term = new Terminal({
+      cursorBlink: true,
+      fontFamily: '"JetBrains Mono", "Fira Code", Menlo, Monaco, "Courier New", monospace',
+      fontSize: 14,
+      lineHeight: 1.2,
+      scrollback: 5000,
+      convertEol: false,
+      theme: {
+        background:       '#0d0d0d',
+        foreground:       '#cdd3de',
+        cursor:           '#cdd3de',
+        cursorAccent:     '#0d0d0d',
+        selectionBackground: 'rgba(255,255,255,0.18)',
+        black:            '#1a1b26',
+        red:              '#f7768e',
+        green:            '#9ece6a',
+        yellow:           '#e0af68',
+        blue:             '#7aa2f7',
+        magenta:          '#bb9af7',
+        cyan:             '#7dcfff',
+        white:            '#a9b1d6',
+        brightBlack:      '#414868',
+        brightRed:        '#f7768e',
+        brightGreen:      '#9ece6a',
+        brightYellow:     '#e0af68',
+        brightBlue:       '#7aa2f7',
+        brightMagenta:    '#bb9af7',
+        brightCyan:       '#7dcfff',
+        brightWhite:      '#c0caf5',
+      },
+    });
+
+    const fitAddon = new FitAddon.FitAddon();
+    term.loadAddon(fitAddon);
+    term.open(document.getElementById('terminal-container'));
+    fitAddon.fit();
+    window.addEventListener('resize', () => fitAddon.fit());
+
+    // -------------------------------------------------------------------------
+    // ANSI helpers
+    // -------------------------------------------------------------------------
+    const A = {
+      reset:      '\x1b[0m',
+      bold:       '\x1b[1m',
+      dim:        '\x1b[2m',
+      boldGreen:  '\x1b[1;32m',
+      boldCyan:   '\x1b[1;36m',
+      boldBlue:   '\x1b[1;34m',
+      green:      '\x1b[32m',
+      yellow:     '\x1b[33m',
+      red:        '\x1b[31m',
+    };
+
+    // Shell prompt (ANSI version for writing; plain version for length maths)
+    const PROMPT_ANSI  = `${A.boldGreen}ubuntu${A.reset}@${A.boldCyan}prod-api-01${A.reset}:${A.boldBlue}~${A.reset}$ `;
+    const PROMPT_PLAIN = 'ubuntu@prod-api-01:~$ '; // used only for .length
+
+    // -------------------------------------------------------------------------
+    // Session state
+    // -------------------------------------------------------------------------
+    const sessionId  = crypto.randomUUID();
+    let llmHistory   = [];   // [{role, content}] — context for the LLM
+    let cmdHistory   = [];   // string[]          — ↑/↓ navigation
+    let historyIdx   = -1;
+    let inputBuf     = '';
+    let cursorPos    = 0;
+    let phase        = 'banner';   // banner | username | password | shell
+    let pendingUser  = '';
+    let loginAttempt = 0;
+    let busy         = false;
+
+    // -------------------------------------------------------------------------
+    // Low-level write helpers
+    // -------------------------------------------------------------------------
+    const w   = (t) => term.write(t);
+    const wln = (t) => term.write(t + '\r\n');
+    const nl  = ()  => term.write('\r\n');
+
+    /** Re-render the current input line (prompt + buffer), then park the cursor. */
+    function redrawLine() {
+      w('\r' + PROMPT_ANSI + inputBuf + '\x1b[K');
+      const offset = inputBuf.length - cursorPos;
+      if (offset > 0) w(`\x1b[${offset}D`);
+    }
+
+    /** Display LLM output in realistic chunks, normalising line endings. */
+    async function displayOutput(text) {
+      const normalised = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n/g, '\r\n');
+      const CHUNK = 80;
+      for (let i = 0; i < normalised.length; i += CHUNK) {
+        w(normalised.slice(i, i + CHUNK));
+        if (i + CHUNK < normalised.length) {
+          await new Promise((r) => setTimeout(r, 8));
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Login / MOTD flow
+    // -------------------------------------------------------------------------
+    function startBanner() {
+      phase = 'banner';
+      wln('');
+      w(`${A.dim}Connecting to prod-api-01.internal (203.0.113.42)... ${A.reset}`);
+      setTimeout(() => {
+        wln(`${A.green}Connected.${A.reset}`);
+        wln('');
+        wln('Ubuntu 22.04.4 LTS');
+        wln('');
+        phase = 'username';
+        w('login as: ');
+      }, 700);
+    }
+
+    function showMOTD() {
+      const now  = new Date().toUTCString();
+      const prev = new Date(Date.now() - 4 * 3600 * 1000).toUTCString();
+      nl();
+      wln('Welcome to Ubuntu 22.04.4 LTS (GNU/Linux 5.15.0-97-generic x86_64)');
+      wln('');
+      wln(' * Documentation:  https://help.ubuntu.com');
+      wln(' * Management:     https://landscape.canonical.com');
+      wln(' * Support:        https://ubuntu.com/advantage');
+      wln('');
+      wln(`  System information as of ${now}`);
+      wln('');
+      wln('  System load:  0.42              Processes:             147');
+      wln('  Usage of /:   34.2% of 49.09GB  Users logged in:       0');
+      wln('  Memory usage: 23%               IPv4 address for eth0: 10.0.1.47');
+      wln('  Swap usage:   0%');
+      wln('');
+      wln('0 updates can be applied immediately.');
+      wln('');
+      wln(`Last login: ${prev} from 192.168.1.50`);
+      nl();
+      showPrompt();
+    }
+
+    function showPrompt() {
+      phase     = 'shell';
+      inputBuf  = '';
+      cursorPos = 0;
+      w(PROMPT_ANSI);
+    }
+
+    // -------------------------------------------------------------------------
+    // Command execution
+    // -------------------------------------------------------------------------
+    async function executeCommand(cmd) {
+      const trimmed = cmd.trim();
+
+      if (!trimmed) { nl(); showPrompt(); return; }
+
+      // Update ↑/↓ history (de-duplicate consecutive identical commands)
+      if (cmdHistory[cmdHistory.length - 1] !== trimmed) cmdHistory.push(trimmed);
+      historyIdx = -1;
+
+      nl();
+      busy = true;
+
+      try {
+        llmHistory.push({ role: 'user', content: trimmed });
+
+        const res = await fetch('/api/session', {
+          method:  'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            command:   trimmed,
+            history:   llmHistory.slice(0, -1),  // everything before this command
+            sessionId,
+          }),
+        });
+
+        const data   = await res.json();
+        const output = (data.output ?? '').trim();
+
+        llmHistory.push({ role: 'assistant', content: output });
+
+        // Bound context window
+        if (llmHistory.length > 40) llmHistory = llmHistory.slice(-40);
+
+        if (output) {
+          await displayOutput(output);
+          if (!output.endsWith('\n')) nl();
+        }
+      } catch {
+        wln(`bash: ${trimmed.split(' ')[0]}: command not found`);
+      } finally {
+        busy = false;
+        showPrompt();
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Input handler
+    // -------------------------------------------------------------------------
+    term.onData((data) => {
+      // --- Multi-character paste -----------------------------------------------
+      if (data.length > 1 && !data.startsWith('\x1b')) {
+        if (phase === 'shell' && !busy) {
+          const printable = data.replace(/[^\x20-\x7e]/g, '');
+          if (printable) {
+            inputBuf  = inputBuf.slice(0, cursorPos) + printable + inputBuf.slice(cursorPos);
+            cursorPos += printable.length;
+            redrawLine();
+          }
+        }
+        return;
+      }
+
+      // --- Escape sequences (arrow keys, Home, End, Delete) --------------------
+      if (data.startsWith('\x1b')) {
+        if (phase !== 'shell' || busy) return;
+
+        if (data === '\x1b[A') {                                    // ↑ history prev
+          if (!cmdHistory.length) return;
+          if (historyIdx === -1) historyIdx = cmdHistory.length;
+          if (historyIdx > 0) {
+            inputBuf  = cmdHistory[--historyIdx];
+            cursorPos = inputBuf.length;
+            redrawLine();
+          }
+        } else if (data === '\x1b[B') {                            // ↓ history next
+          if (historyIdx === -1) return;
+          historyIdx++;
+          inputBuf  = historyIdx < cmdHistory.length ? cmdHistory[historyIdx] : (historyIdx = -1, '');
+          cursorPos = inputBuf.length;
+          redrawLine();
+        } else if (data === '\x1b[C') {                            // → right
+          if (cursorPos < inputBuf.length) { cursorPos++; w('\x1b[C'); }
+        } else if (data === '\x1b[D') {                            // ← left
+          if (cursorPos > 0) { cursorPos--; w('\x1b[D'); }
+        } else if (data === '\x1b[H' || data === '\x1b[1~') {     // Home
+          if (cursorPos > 0) { w(`\x1b[${cursorPos}D`); cursorPos = 0; }
+        } else if (data === '\x1b[F' || data === '\x1b[4~') {     // End
+          const d = inputBuf.length - cursorPos;
+          if (d > 0) { w(`\x1b[${d}C`); cursorPos = inputBuf.length; }
+        } else if (data === '\x1b[3~') {                           // Delete key
+          if (cursorPos < inputBuf.length) {
+            inputBuf = inputBuf.slice(0, cursorPos) + inputBuf.slice(cursorPos + 1);
+            redrawLine();
+          }
+        }
+        return;
+      }
+
+      // --- Control characters --------------------------------------------------
+      if (data === '\x03') {             // Ctrl+C
+        if (phase === 'shell') {
+          w('^C');
+          nl();
+          inputBuf = ''; cursorPos = 0;
+          if (!busy) showPrompt();
+        }
+        return;
+      }
+      if (data === '\x0c') {             // Ctrl+L — clear screen
+        if (phase === 'shell' && !busy) {
+          term.clear();
+          w(PROMPT_ANSI + inputBuf);
+          const d = inputBuf.length - cursorPos;
+          if (d > 0) w(`\x1b[${d}D`);
+        }
+        return;
+      }
+      if (data === '\x01') {             // Ctrl+A — beginning of line
+        if (phase === 'shell' && !busy && cursorPos > 0) {
+          w(`\x1b[${cursorPos}D`); cursorPos = 0;
+        }
+        return;
+      }
+      if (data === '\x05') {             // Ctrl+E — end of line
+        if (phase === 'shell' && !busy) {
+          const d = inputBuf.length - cursorPos;
+          if (d > 0) { w(`\x1b[${d}C`); cursorPos = inputBuf.length; }
+        }
+        return;
+      }
+      if (data === '\x15') {             // Ctrl+U — kill to beginning
+        if (phase === 'shell' && !busy && inputBuf) {
+          inputBuf = ''; cursorPos = 0; redrawLine();
+        }
+        return;
+      }
+      if (data === '\x0b') {             // Ctrl+K — kill to end
+        if (phase === 'shell' && !busy && cursorPos < inputBuf.length) {
+          inputBuf = inputBuf.slice(0, cursorPos); redrawLine();
+        }
+        return;
+      }
+
+      // --- Backspace -----------------------------------------------------------
+      if (data === '\x7f' || data === '\b') {
+        if (phase === 'shell' && !busy) {
+          if (cursorPos > 0) {
+            inputBuf = inputBuf.slice(0, cursorPos - 1) + inputBuf.slice(cursorPos);
+            cursorPos--;
+            redrawLine();
+          }
+        } else if (phase === 'username') {
+          if (pendingUser.length > 0) { pendingUser = pendingUser.slice(0, -1); w('\b \b'); }
+        }
+        // Password: don't echo
+        return;
+      }
+
+      // --- Enter ---------------------------------------------------------------
+      if (data === '\r') {
+        if (busy) return;
+
+        if (phase === 'username') {
+          nl();
+          if (pendingUser) { phase = 'password'; w(`${pendingUser}@203.0.113.42's password: `); }
+          else             w('login as: ');
+        } else if (phase === 'password') {
+          nl();
+          if (loginAttempt === 0) {
+            loginAttempt++;
+            wln('Permission denied, please try again.');
+            w(`${pendingUser}@203.0.113.42's password: `);
+          } else {
+            showMOTD();
+          }
+        } else if (phase === 'shell') {
+          executeCommand(inputBuf);
+        }
+        return;
+      }
+
+      // --- Printable ASCII -----------------------------------------------------
+      const charCode = data.charCodeAt(0);
+      if (charCode >= 32 && charCode < 127) {
+        if (phase === 'username') {
+          pendingUser += data; w(data);
+        } else if (phase === 'shell' && !busy) {
+          inputBuf  = inputBuf.slice(0, cursorPos) + data + inputBuf.slice(cursorPos);
+          cursorPos++;
+          redrawLine();
+        }
+        // password: swallow silently
+      }
+    });
+
+    // -------------------------------------------------------------------------
+    // Boot
+    // -------------------------------------------------------------------------
+    term.focus();
+    startBanner();
+  </script>
+</body>
+</html>

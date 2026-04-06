@@ -1,0 +1,68 @@
+name: Index TTP Manifests
+
+# Runs whenever the edge function commits a new TTP manifest file, and can
+# also be triggered manually for a full re-index.
+on:
+  push:
+    paths:
+      - 'manifests/**.json'
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed to commit the updated INDEX.json
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2   # need HEAD and HEAD~1 to detect the new file
+
+      - name: Build TTP index
+        id: build
+        run: |
+          python3 - << 'PYEOF'
+          import json, glob, os, sys
+          from collections import defaultdict
+
+          manifests = []
+          for path in sorted(glob.glob('manifests/*.json')):
+              try:
+                  with open(path) as f:
+                      manifests.append(json.load(f))
+              except Exception as e:
+                  print(f"WARN: could not parse {path}: {e}", file=sys.stderr)
+
+          tactics    = defaultdict(int)
+          techniques = defaultdict(int)
+          sessions   = set()
+
+          for m in manifests:
+              sessions.add(m.get('session_id', 'unknown'))
+              if t := m.get('tactic'):  tactics[t]    += 1
+              if t := m.get('technique'): techniques[t] += 1
+
+          index = {
+              'generated_at':      __import__('datetime').datetime.utcnow().isoformat() + 'Z',
+              'total_events':      len(manifests),
+              'unique_sessions':   len(sessions),
+              'tactics_summary':   dict(sorted(tactics.items(),    key=lambda x: -x[1])),
+              'technique_summary': dict(sorted(techniques.items(), key=lambda x: -x[1])),
+          }
+
+          out = 'manifests/INDEX.json'
+          with open(out, 'w') as f:
+              json.dump(index, f, indent=2)
+          print(f"Indexed {len(manifests)} events across {len(sessions)} sessions.")
+          PYEOF
+
+      - name: Commit updated index
+        run: |
+          git config user.name  "MimicNet"
+          git config user.email "mimicnet@noreply.github.com"
+          git add manifests/INDEX.json
+          # Only commit if there are actual changes
+          git diff --staged --quiet || git commit -m "chore(ttp): update manifest index [skip ci]"
+          git push

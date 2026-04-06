@@ -1,0 +1,8 @@
+node_modules/
+.vercel/
+.env
+.env.local
+
+# Local test manifests — production manifests are committed via GitHub API
+manifests/*.json
+!manifests/.gitkeep

@@ -191,21 +191,27 @@
       busy = true;
 
       try {
-        llmHistory.push({ role: 'user', content: trimmed });
-
         const res = await fetch('/api/session', {
           method:  'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             command:   trimmed,
-            history:   llmHistory.slice(0, -1),  // everything before this command
+            history:   llmHistory,  // validated previous turns; the new command is separate
             sessionId,
           }),
         });
 
-        const data   = await res.json();
-        const output = (data.output ?? '').trim();
+        const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        if (!res.ok) {
+          wln(`Error: ${data.error ?? `HTTP ${res.status}`}`);
+          return;
+        }
+        if (typeof data.output !== 'string') {
+          throw new Error('Service returned an invalid response');
+        }
+        const output = data.output.trim();
 
+        llmHistory.push({ role: 'user', content: trimmed });
         llmHistory.push({ role: 'assistant', content: output });
 
         // Bound context window
@@ -215,8 +221,9 @@
           await displayOutput(output);
           if (!output.endsWith('\n')) nl();
         }
-      } catch {
-        wln(`bash: ${trimmed.split(' ')[0]}: command not found`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Request failed';
+        wln(`Error: ${message}`);
       } finally {
         busy = false;
         showPrompt();

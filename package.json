@@ -2,10 +2,13 @@
   "name": "mimicnet",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
   "description": "LLM-driven adaptive honeypot — dynamic deception via DeepSeek-R1",
   "scripts": {
     "dev": "vercel dev",
-    "deploy": "vercel --prod"
+    "deploy": "vercel --prod",
+    "build": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.19.39",

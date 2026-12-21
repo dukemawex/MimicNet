@@ -6,3 +6,5 @@ node_modules/
 # Local test manifests — production manifests are committed via GitHub API
 manifests/*.json
 !manifests/.gitkeep
+
+dist/

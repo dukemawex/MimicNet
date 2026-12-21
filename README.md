@@ -58,7 +58,7 @@ Add the four environment variables above in **Vercel → Project → Settings �
 | Layer | Detail |
 |---|---|
 | **Frontend** | `public/index.html` — xterm.js terminal with a realistic SSH login flow (fake banner, two-attempt login, MOTD). All input is handled client-side; each command POSTs to the edge function. |
-| **Edge Function** | `api/session.ts` — builds a conversation history, calls DeepSeek-R1 with a detailed system prompt that defines the fake Ubuntu server, strips chain-of-thought `<think>` blocks, and returns the terminal output. Simultaneously fires a non-blocking call to store a TTP manifest. |
+| **Edge Function** | `api/session.ts` — validates bounded request input, builds a conversation history, calls DeepSeek-R1 with a detailed system prompt that defines the fake Ubuntu server, strips chain-of-thought `<think>` blocks, and returns the terminal output. Manifest storage uses the edge `waitUntil` hook when available. Configuration and upstream failures return explicit HTTP errors. |
 | **TTP Manifests** | Each command is classified against a MITRE ATT&CK mapping and written as a JSON file to `manifests/` via the GitHub Contents API (`PUT /repos/{owner}/{repo}/contents/manifests/{timestamp}-{sessionId}.json`). |
 | **GitHub Actions** | `.github/workflows/index-manifests.yml` triggers on every push to `manifests/**.json` and regenerates `manifests/INDEX.json` with a summary of tactics, techniques, and session counts. |
 
@@ -97,3 +97,13 @@ Add the four environment variables above in **Vercel → Project → Settings �
 ├── tsconfig.json
 └── vercel.json
 ```
+## Offline verification
+
+```bash
+npm ci
+npm run build
+npm test
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+```
+
+The tests mock OpenRouter and GitHub. They never consume API credits or write manifests. The indexer validates every event, excludes `manifests/INDEX.json` from its input, and fails on malformed records instead of counting them as unknown sessions.
